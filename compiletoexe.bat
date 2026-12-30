@@ -19,6 +19,7 @@ if not defined CMAKE (echo CMake is missing. Restart the PC and run this again. 
 
 if not exist models mkdir models
 for %%F in (2026_ferrari_sf-26.glb 2026_mercedes_w17.glb 2026_audi_r26.glb 2026_redbull_rb22.glb suzuka_circuit_2001_layout.glb circuit_de_la_sarthe_le_mans_1989_layout.glb) do call :model %%F
+call :model wind_tunnel.glb
 if defined MISSING goto :fail
 if not exist models\sky.hdr curl -L --fail -o models\sky.hdr https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/kloofendal_48d_partly_cloudy_puresky_2k.hdr
 if not exist models\sky.hdr echo HDRI download failed. The game will use its own sky.

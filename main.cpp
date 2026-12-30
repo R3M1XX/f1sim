@@ -8,6 +8,9 @@
 #include "env.h"
 #include "wheels.h"
 #include <string>
+#include "wing.h"
+#include "tyrehud.h"
+#include "setup.h"
 
 static Model loadCar(const std::string& path) {
     Model m = LoadModel(path.c_str());
@@ -64,8 +67,16 @@ int main(int argc, char** argv) {
     if (!load(0)) { CloseWindow(); return 1; }
     int ti = 0, ci = 0, last = 0; bool cockpit = false, halfway = false, pad = false;
     Model model = loadCar(dir + "/" + files[0]); shade(model);
-    Car car; car.reset(tracks[0], 0);
+    Car car; loadSetup(car.setup); int row = 0; bool tuning = false; car.reset(tracks[0], 0);
     Wheels wheels; wheels.init(model);
+    WingLab lab; lab.load(dir); lab.rebuild(0); bool designing = false, fitted = false;
+    auto reloadCar = [&]() { // fresh model, with the stock rear wing hidden when a custom one is fitted
+        UnloadModel(model); model = loadCar(dir + "/" + files[ci]); shade(model);
+        fitted = lab.on[ci]; lab.flow.measure(model);
+        if (fitted || designing) clipStockWing(model);
+        wheels.init(model); lab.rebuild(ci);
+    };
+    reloadCar();
     Input in; float acc = 0, lap = 0, best = 0;
     Camera3D cam = {{0,5,10}, {0,0,0}, {0,1,0}, 65, CAMERA_PERSPECTIVE};
     auto restart = [&](int i) { car.reset(tracks[ti], i); last = car.idx; lap = 0; halfway = false; };
@@ -75,6 +86,19 @@ int main(int argc, char** argv) {
     Menu ui; Action action = NONE; bool menu = true, started = false; float orbit = 2.3f;
     while (!WindowShouldClose() && action != QUIT) {
         float dt = std::min(GetFrameTime(), 0.05f);
+        if (tuning) {
+            if (setupScreen(car.setup, row)) { tuning = false; restart(0); started = false; }
+            continue;
+        }
+        if (action == SETUP) { tuning = true; action = NONE; continue; }
+        if (designing) {
+            bool leave = IsKeyPressed(KEY_ESCAPE);
+            if (leave) { lab.save(); BeginDrawing(); EndDrawing(); }
+            else leave = lab.run(model, ci, names[ci], dt);
+            if (leave) { designing = false; reloadCar(); }
+            continue;
+        }
+        if (action == WING) { designing = true; action = NONE; reloadCar(); continue; }
         if (IsKeyPressed(KEY_ESCAPE) || (IsGamepadAvailable(0) && IsGamepadButtonPressed(0, GAMEPAD_BUTTON_MIDDLE_RIGHT))) {
             if (!menu) { menu = true; ui.open(Menu::PAUSE); }
             else if (!ui.back() && started) menu = false;
@@ -82,10 +106,7 @@ int main(int argc, char** argv) {
         // Car selection is intentionally menu-only; number keys never switch cars while driving.
         if (action == CAR) {
             ci = (ci+1) % 4;
-            UnloadModel(model);
-            model = loadCar(dir + "/" + files[ci]);
-            shade(model);
-            wheels.init(model);
+            reloadCar();
         }
         if (IsKeyPressed(KEY_M) || action == TRACK) {
             int next = (ti+1) % (int)tracks.size(); if (!load(next)) break;
@@ -97,7 +118,14 @@ int main(int argc, char** argv) {
         if (action == HDRI && hdrAvailable) env.on = !env.on;
         if (action == MAINMENU) { started = false; restart(0); ui.open(Menu::MAIN); }
         action = NONE;
-        if (IsKeyPressed(KEY_R)) restart(car.idx);
+        if (IsKeyPressed(KEY_R)) { car.recover(tracks[ti]); last = car.idx; }
+        auto button = [](int b) { return IsGamepadAvailable(0) && IsGamepadButtonPressed(0, b); };
+        if (!menu) {
+            if (IsKeyPressed(KEY_E) || button(GAMEPAD_BUTTON_RIGHT_TRIGGER_1)) car.pt.request = 1;
+            if (IsKeyPressed(KEY_Q) || button(GAMEPAD_BUTTON_LEFT_TRIGGER_1)) car.pt.request = -1;
+            if (IsKeyPressed(KEY_F)) car.pt.autoBox = !car.pt.autoBox;
+            if (IsKeyPressed(KEY_B) || button(GAMEPAD_BUTTON_RIGHT_FACE_UP)) car.pt.mode = (car.pt.mode+1)%3;
+        }
         if (IsKeyPressed(KEY_C)) cockpit = !cockpit;
         if (IsKeyPressed(KEY_T)) in.tc = !in.tc;
         if (IsKeyPressed(KEY_X)) in.xmode = !in.xmode;
@@ -116,6 +144,8 @@ int main(int argc, char** argv) {
         }
         if (in.brake > 0.3f) in.xmode = false;
         const Track& t = tracks[ti];
+        Aero aero = aeroOf(lab.spec[ci]);
+        car.wingCz = fitted ? aero.cz : STOCK_CZ; car.wingCd = fitted ? aero.cd : STOCK_CD;
         if (menu) { in.throttle = in.brake = in.steer = 0; acc = 0; }
         else for (acc += dt; acc >= 0.0005f; acc -= 0.0005f) car.step(t, in, 0.0005f);
         int n = (int)t.p.size(); if (!menu) lap += dt;
@@ -140,20 +170,24 @@ int main(int argc, char** argv) {
             cam.position = Vector3Distance(cam.position, want) > 40 ? want : Vector3Lerp(cam.position, want, 1-std::exp(-10*dt));
             cam.target = Vector3Add(pos, {0, 0.8f, 0});
         }
-        prepare(maps[ti]); prepare(model);
+        prepare(maps[ti]); prepare(model); prepare(lab.mesh);
         post.resize();
         wheels.update(model, car, false, menu ? 0.0f : dt);
         Matrix base = model.transform;
         model.transform = MatrixMultiply(base,
             MatrixMultiply(MatrixRotateX(car.roll), MatrixMultiply(MatrixRotateZ(car.pitch), MatrixRotateY(car.yaw))));
         auto scene = [&](bool depthOnly) {
-            for (Model* md : {&maps[ti], &model})
+            for (Model* md : {&maps[ti], &model, &lab.mesh})
                 for (int i = 0; i < md->materialCount; i++) md->materials[i].shader = depthOnly ? post.depth : atmo.scene;
             rlDisableBackfaceCulling();
             if (!depthOnly) atmo.paint(0);
             DrawModel(maps[ti], {0, 0, 0}, tracks[ti].scale, WHITE);
             if (!depthOnly) atmo.paint(1);
             DrawModel(model, pos, 1, WHITE);
+            if (fitted) {
+                lab.mesh.transform = MatrixMultiply(MatrixRotateX(car.roll), MatrixMultiply(MatrixRotateZ(car.pitch), MatrixRotateY(car.yaw)));
+                DrawModel(lab.mesh, pos, 1, WHITE);
+            }
         };
         if (effects) { post.beginShadow(pos, env.dir()); scene(true); post.end(); }
         Vector3 cf = Vector3Normalize(Vector3Subtract(cam.target, cam.position)), cr = Vector3Normalize(Vector3CrossProduct(cf, cam.up));
@@ -183,20 +217,19 @@ int main(int argc, char** argv) {
         post.present(cam.position, Vector3Add(pos, {0, 0.6f, 0}), menu ? 0.0f : 0.35f, env.dir(), effects);
         if (menu) action = ui.draw(names[ci], tracks[ti].name, quality > 0, effects, !hdrAvailable ? "No sky.hdr found" : env.on ? "On" : "Off");
         else {
-        int kmh = int(std::hypot(car.vx, car.vy)*3.6f), gear = std::min(8, 1 + kmh/42);
-        DrawRectangle(10, 10, 330, 150, Fade(BLACK, 0.6f));
+        int kmh = int(std::hypot(car.vx, car.vy)*3.6f), gear = car.pt.gear;
+        DrawRectangle(10, 10, 390, 215, Fade(BLACK, 0.6f));
+        const char* modes[] = {"harvest", "balanced", "attack"};
+        DrawRectangle(20, 168, 370, 8, DARKGRAY);
+        DrawRectangle(20, 168, (int)(370*std::min(1.0f, car.pt.rpm/13000)), 8, car.pt.rpm > 11500 ? RED : LIME);
+        DrawText(TextFormat("Battery %.0f%%  %s (B)", car.pt.soc/4e4f, modes[car.pt.mode]), 20, 182, 18, SKYBLUE);
+        DrawText(TextFormat("Fuel %.1f kg   %s gearbox (F)", car.pt.fuel, car.pt.autoBox ? "Auto" : "Manual"), 20, 202, 18, WHITE);
         DrawText(TextFormat("%s  |  %s", names[ci], t.name), 20, 20, 20, WHITE);
         DrawText(TextFormat("%3d km/h   %s", kmh, in.reverse ? "R" : TextFormat("G%d", gear)), 20, 48, 30, WHITE);
         DrawText(TextFormat("Lap %.2f   Best %.2f", lap, best), 20, 86, 20, WHITE);
         DrawText(TextFormat("Assist %s (T)   Aero %s (X)", in.tc ? "on" : "off", in.xmode ? "STRAIGHT" : "CORNER"), 20, 112, 20, WHITE);
         if (car.airborne) DrawText("AIRBORNE", 20, 136, 20, ORANGE);
-        const char* sn[] = {"road","kerb","grass","gravel"};
-        for (int i = 0; i < 4; i++) {
-            int x = 20 + (i%2)*100, y = GetScreenHeight() - 150 + (i/2)*70;
-            float T = car.w[i].temp;
-            DrawRectangle(x, y, 90, 60, T < 80 ? BLUE : T < 120 ? DARKGREEN : RED);
-            DrawText(TextFormat("%.0f C\n%s", T, sn[car.w[i].surf]), x+8, y+8, 20, WHITE);
-        }
+        drawTyres(car);
         float sc = 200/(t.length*0.4f); Vector2 mid = {GetScreenWidth()-160.0f, 170};
         float cx = 0, cy = 0; for (auto& p : t.p) { cx += p.x/n; cy += p.y/n; }
         auto map = [&](float x, float y) { return Vector2{mid.x+(x-cx)*sc, mid.y-(y-cy)*sc}; };
